@@ -5,8 +5,9 @@ import base64
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 import aiohttp
@@ -23,6 +24,7 @@ from .capabilities import (
     CMD_QUERY_STATUS,
     CMD_SET_AUTO_LOCK,
     CMD_LOCK_SETTINGS,
+    CMD_PAGING_LOG_148,
     DEFAULT_CAPABILITIES,
     LITHIUM_BATTERY_TYPES,
     LOG_RECORD_CHARS_WIDE,
@@ -1020,30 +1022,103 @@ _BLE_ERRORS = {
 
 
 # Access-log event types.  The app resolves these through a two-stage string
-# switch — the code maps to an index, and the index maps to a label hundreds of
-# lines away — so the code and its meaning are never adjacent in the source.
+# switch in UnlockRecordAdapter — the code maps to an index, and the index maps
+# to a label hundreds of lines away — so the code and its meaning are never
+# adjacent in the source.
 #
-# This table is as complete as the app itself.  The label switch stops at index
-# 31, and higher codes (42 and up, which these locks emit often) map to indices
-# beyond that and fall through to a default branch which renders them
-# generically.  So there is no per-code label to recover for them: the app does
-# not distinguish them either, and reporting the raw number is more honest than
-# inventing a name.
+# An earlier reading concluded the label switch stopped at index 31, and left
+# every code from 42 up unnamed.  It does not: the higher indices are written as
+# character literals (case '%': is index 37), which that reading missed.  Each
+# label below was resolved from code to index to string resource, and the codes
+# whose label the app computes some other way are left out, so they still show
+# as "type N" rather than a guess.
 #
-# Note this identifies *how* the lock was opened, not which credential type was
-# used: fingerprint and RFID are distinguished via separate sensor lists that
-# these locks do not expose.
+# Labels already published keep their wording, so an automation matching on
+# event_type keeps working, with one exception: 4 was "physical key" and is
+# really "Unlocked Manually" (turning the thumb-turn).  The key is 83.
+#
+# These say *how* the lock was opened or what it reported, not which credential
+# was used: fingerprint and RFID slots are told apart through separate sensor
+# lists that these locks do not expose.
 _OPEN_TYPE_LABELS = {
     "2": "keypad",
-    "4": "physical key",
+    "4": "unlocked manually",
     "6": "lock clock updated",
     "7": "alarm",
     "8": "low battery",
     "9": "emergency code",
+    "12": "one-time code",
+    "14": "keypad",
     "16": "guest code",
     "17": "guest one-time code",
     "21": "one-time code",
     "31": "long-term guest one-time code",
+    "38": "auto-lock skipped, door open",
+    "39": "key cover on",
+    "40": "key cover off",
+    "41": "locked at the touchscreen",
+    "42": "auto lock",
+    "43": "locked by app",
+    "44": "locked by keypad",
+    "45": "rain mode on",
+    "46": "rain mode off",
+    "47": "locked by the logo button",
+    "48": "locked by lifting the handle",
+    "49": "locked by pushing the handle down",
+    "50": "unlocked by pushing the handle down",
+    "51": "welcome mode on",
+    "52": "welcome mode off",
+    "54": "app (unit owner)",
+    "55": "access code (unit owner)",
+    "56": "fingerprint",
+    "57": "RFID card",
+    "58": "locked by Z-Wave",
+    "59": "lock calibration",
+    "60": "exit button",
+    "61": "wireless doorbell",
+    "62": "door not closed",
+    "66": "multi-tier verification",
+    "71": "forced unlock",
+    "72": "power restored, clock set",
+    "73": "duress unlock",
+    "75": "twin credential",
+    "76": "safe power cable disconnected",
+    "77": "duress alert",
+    "78": "safe mode on",
+    "79": "safe mode off",
+    "80": "locked manually",
+    "82": "door sensor opening",
+    "83": "physical key",
+    "84": "doorbell pressed",
+    "85": "bolt malfunction",
+    "86": "router connection failed",
+    "88": "server connection failed",
+    "89": "server connected",
+    "91": "empty data frame",
+    "92": "face (Visage ID)",
+    "93": "Apple Home Key",
+    "94": "locked via Apple Home Key",
+    "96": "server disconnected",
+    "97": "lock malfunction",
+    "98": "welcome mode exit error",
+    "99": "access code with Home Key",
+    "100": "locked via access code",
+    "101": "locked via access code with Home Key",
+    "102": "Visage ID failed repeatedly",
+    "103": "Visage ID triggered frequently",
+    "104": "4 Visage ID failures today",
+    "105": "virtual keypad",
+    "106": "HomeKit NFC",
+    "107": "locked via HomeKit NFC",
+    "108": "fingerprint false trigger",
+    "110": "lock and door sensor disagree",
+    "111": "portal",
+    "112": "locked via portal",
+    "113": "Google",
+    "114": "locked via Google",
+    "115": "Alexa",
+    "116": "locked via Alexa",
+    "117": "door sensor closing",
 }
 
 
@@ -1240,14 +1315,48 @@ def build_query_log_cmd(
     return _aes_wrap(raw, derive_aes_key(master_code, uuid))
 
 
-def _decode_packed_datetime(hex12: str) -> int | None:
+def lock_timezone(lock: dict) -> tzinfo | None:
+    """The lock's own UTC offset, from the lock list's ``tz`` field ("+11:00").
+
+    The app reads log times, and builds the paged log query's date range, in
+    this zone: TimeZoneUtil does TimeZone.getTimeZone("GMT" + tz). None when the
+    field is missing or unreadable, which means local time, just as the app
+    falls back to the phone's own zone.
+    """
+    match = re.fullmatch(r"([+-])(\d{1,2})(?::?(\d{2}))?", str(lock.get("tz") or "").strip())
+    if not match:
+        return None
+    sign, hours, minutes = match.group(1), int(match.group(2)), int(match.group(3) or 0)
+    if hours > 14 or minutes > 59:
+        return None
+    offset = timedelta(hours=hours, minutes=minutes)
+    return timezone(-offset if sign == "-" else offset)
+
+
+def paging_window(tz: tzinfo | None, now: datetime | None = None) -> tuple[int, int]:
+    """The date range the app asks a lock's log for: the last seven days.
+
+    Midnight six days ago to the last millisecond of today, both in the lock's
+    own zone (UnlockRecordFragment). The app never sends a real start with an
+    open end. Sending one is what this integration did, and the lock answered
+    with a single page that stopped well short of the newest records (#16).
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(tz)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = midnight - timedelta(days=6)
+    end = midnight + timedelta(days=1) - timedelta(milliseconds=1)
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def _decode_packed_datetime(hex12: str, tz: tzinfo | None = None) -> int | None:
     """Decode a 6-byte packed yyMMddHHmmss timestamp to epoch milliseconds.
 
     Each byte holds one component as hex digits that read as decimal — 0x25 is
     the year 25, not 37.  This is the inverse of the encoding used when building
     a status query, and DataUtils.m86669x in the app.
 
-    Returned in the local timezone, since the lock keeps local wall-clock time.
+    The lock keeps wall-clock time in its own zone, so it is read in ``tz`` (see
+    lock_timezone), or in local time when that is unknown.
     """
     if len(hex12) < 12:
         return None
@@ -1259,7 +1368,7 @@ def _decode_packed_datetime(hex12: str) -> int | None:
     if not (1 <= month <= 12 and 1 <= day <= 31 and hour < 24 and minute < 60 and second < 60):
         return None
     try:
-        stamp = datetime(2000 + year, month, day, hour, minute, second)
+        stamp = datetime(2000 + year, month, day, hour, minute, second, tzinfo=tz)
     except ValueError:
         return None
     return int(stamp.timestamp() * 1000)
@@ -1270,6 +1379,7 @@ def parse_log_ack(
     master_code: str,
     uuid: str,
     caps: LockCapabilities | None = None,
+    tz: tzinfo | None = None,
 ) -> list[dict] | None:
     """Parse a SyncUnlockRecord response into access-log records.
 
@@ -1299,7 +1409,7 @@ def parse_log_ack(
         records: list[dict] = []
         for start in range(0, usable, width):
             rec = body[start:start + width]
-            timestamp = _decode_packed_datetime(rec[0:12])
+            timestamp = _decode_packed_datetime(rec[0:12], tz)
             if timestamp is None:
                 # Zero padding at the end of the block decodes as an impossible
                 # date; that marks the end of the real records.
@@ -1367,7 +1477,7 @@ async def api_query_lock_log(
                     cod, lock.get("blename"), describe_cod(cod),
                 )
                 return None
-            return parse_log_ack(body["ACK"], mc, uuid, caps)
+            return parse_log_ack(body["ACK"], mc, uuid, caps, lock_timezone(lock))
     except Exception:
         _LOGGER.exception("query lock log failed for lock %s", lock.get("blename"))
         return None
@@ -1383,21 +1493,18 @@ def _digits_to_packed_hex(digits: str) -> str:
     return "".join(f"{int(digits[i:i + 2]):02x}" for i in range(0, len(digits), 2))
 
 
-def _paging_bounds(epoch_ms: int | None) -> tuple[str, str]:
+def _paging_bounds(epoch_ms: int | None, tz: tzinfo | None = None) -> tuple[str, str]:
     """Encode one end of the paged-log date range.
 
-    Returns (date, time) — 3 bytes of yyMMdd and 5 bytes of yyMMddHHmm.  A
-    non-positive bound becomes the "unlimited" sentinels, which is how the app
-    asks for an open-ended range.
-
-    The split into a 6-digit and a 10-digit field follows getNum6StringByLong /
-    getNum10StringByLong; the exact field meanings are inferred from their
-    lengths, so this is validated against a lock whose log we can already read
-    before being relied on.
+    Returns (date, time) — 3 bytes of yyMMdd and 5 bytes of yyMMddHHmm, in the
+    lock's own zone as the app writes them (getNum6StringByLong with the lock's
+    time zone), or local time when that is unknown.  A non-positive bound
+    becomes the "unlimited" sentinels.  The app only sends those when both ends
+    are open, asking for the whole log.
     """
     if not epoch_ms or epoch_ms <= 0:
         return PAGING_DATE_UNLIMITED, PAGING_TIME_UNLIMITED
-    stamp = datetime.fromtimestamp(epoch_ms / 1000)
+    stamp = datetime.fromtimestamp(epoch_ms / 1000, tz)
     return (
         _digits_to_packed_hex(stamp.strftime("%y%m%d")),
         _digits_to_packed_hex(stamp.strftime("%y%m%d%H%M")),
@@ -1407,11 +1514,12 @@ def _paging_bounds(epoch_ms: int | None) -> tuple[str, str]:
 def build_paging_log_cmd(
     master_code: str,
     uuid: str,
-    index: int = 0,
+    position: int = 1,
     start_ms: int | None = None,
     end_ms: int | None = None,
     nonce: str | None = None,
     caps: LockCapabilities | None = None,
+    tz: tzinfo | None = None,
 ) -> str:
     """Build a PagingLogCmd frame — the paged, date-bounded access-log query.
 
@@ -1419,22 +1527,26 @@ def build_paging_log_cmd(
     asks for a bounded window one page at a time, which is what makes it usable
     on locks whose BLE link cannot carry the bulk transfer.
 
+    ``position`` is the 1-based number of the first record wanted, not a page
+    number: the app starts at 1 and continues from the count the lock last
+    reported, plus one (PagingLogCmdDataSource). This sent page numbers from 0.
+
     Layout (PagingLogCmd.getData):
 
-        cmd | mc_len | enc_mc | start_date | end_date | index | start_time |
+        cmd | mc_len | enc_mc | start_date | end_date | position | start_time |
         end_time | nonce
     """
     caps = caps or DEFAULT_CAPABILITIES
     enc_mc = encrypt_master_code(master_code, uuid)
-    start_date, start_time = _paging_bounds(start_ms)
-    end_date, end_time = _paging_bounds(end_ms)
+    start_date, start_time = _paging_bounds(start_ms, tz)
+    end_date, end_time = _paging_bounds(end_ms, tz)
     raw = _assemble_fields(
         caps.paging_log_cmd_code,
         f"{len(enc_mc) // 2:d}",
         enc_mc,
         start_date,
         end_date,
-        f"{index & 0xFF:02x}{(index >> 8) & 0xFF:02x}",  # 2-byte little endian
+        f"{position & 0xFF:02x}{(position >> 8) & 0xFF:02x}",  # 2-byte little endian
         start_time,
         end_time,
         (nonce or "").upper(),
@@ -1446,13 +1558,22 @@ def parse_paging_log_ack(
     ack_hex: str,
     master_code: str,
     uuid: str,
+    cmd_code: str | None = None,
+    tz: tzinfo | None = None,
 ) -> dict[str, Any] | None:
     """Parse a PagingLogCmd response.
 
     Header is total, current and the record count in this page, each a 2-byte
-    little-endian value, followed by fixed-width records:
+    little-endian value. ``total`` is the number of records in the requested
+    range and ``current`` the position of the last one delivered so far, which
+    is why the next request starts at ``current + 1``. Then fixed-width records,
+    whose middle differs by command (Log124Cmd / Log148Cmd):
 
-        date(6B) | open_type(1B) | slot(4B LE) | record_id(2B LE)
+        0x7C: date(6B) | open_type(1B) | slot(4B LE)                    | record_id(2B LE)
+        0x94: date(6B) | open_type(1B) | slot(2B LE) | related_user(2B LE) | record_id(2B LE)
+
+    Reading the 0x94 form as one 4-byte slot merged the related user into the
+    slot number.
     """
     h = ack_hex.upper()
     try:
@@ -1465,6 +1586,7 @@ def parse_paging_log_ack(
             return None
         d = AES.new(derive_aes_key(master_code, uuid), AES.MODE_ECB).decrypt(payload).hex().upper()
         if len(d) < 12:
+            _LOGGER.debug("paged log reply too short to hold a header: %s", d)
             return None
 
         def le16(chunk: str) -> int:
@@ -1481,17 +1603,18 @@ def parse_paging_log_ack(
             rec = body[start:start + PAGING_LOG_RECORD_CHARS]
             if len(rec) < PAGING_LOG_RECORD_CHARS:
                 break
-            timestamp = _decode_packed_datetime(rec[0:12])
+            timestamp = _decode_packed_datetime(rec[0:12], tz)
             if timestamp is None:
                 break
-            slot = sum(int(rec[14 + n * 2:16 + n * 2], 16) << (8 * n) for n in range(4))
-            records.append({
-                "tm": timestamp,
-                "co": str(int(rec[12:14], 16)),
-                "pid": None if slot in (0xFF, 0xFFFF, 0xFFFFFFFF) else slot,
-                "id": le16(rec[22:26]),
-                "na": "",
-            })
+            record = {"tm": timestamp, "co": str(int(rec[12:14], 16)), "na": ""}
+            if str(cmd_code or "").upper() == CMD_PAGING_LOG_148:
+                slot = le16(rec[14:18])
+                record["related_user"] = le16(rec[18:22])
+            else:
+                slot = sum(int(rec[14 + n * 2:16 + n * 2], 16) << (8 * n) for n in range(4))
+            record["pid"] = None if slot in (0xFF, 0xFFFF, 0xFFFFFFFF) else slot
+            record["id"] = le16(rec[22:26])
+            records.append(record)
         return {
             "records": records,
             "total": total,
@@ -1526,28 +1649,29 @@ async def api_query_lock_log_paged(
     lock's ACK, or None. A hubless lock is reached over the MQTT broker only:
     senddata relays through a Secure LINK hub and refuses those with cod=930,
     which is all the log read ever got from them (#16).
+
+    Paged the way the app pages it (PagingLogCmdDataSource): the first request
+    asks for record 1, each next one for the lock's reported position plus one,
+    until that position reaches the total. A page that does not come back
+    usable is asked for once more. The app tries five times, but over the broker
+    each try can wait twenty seconds. Records seen twice are kept once.
     """
     mc = str(lock["mc"])
     uuid = lock["ID"]
+    name = lock.get("blename") or uuid
+    caps = caps or DEFAULT_CAPABILITIES
+    tz = lock_timezone(lock)
     records: list[dict] = []
-    index = 0
+    seen: set[tuple] = set()
+    position = 1
 
-    for _ in range(max_pages):
-        cmd_hex = build_paging_log_cmd(mc, uuid, index, start_ms, end_ms, nonce, caps)
+    async def fetch(cmd_hex: str) -> tuple[str | None, str]:
+        """One request: the lock's ACK, or None with the reason it is missing."""
         if exchange is not None:
             ack = await exchange(cmd_hex)
-            page = parse_paging_log_ack(ack, mc, uuid) if ack else None
-            if page is None:
-                _LOGGER.debug(
-                    "paged log over MQTT: no usable page %d from %s",
-                    index, lock.get("blename") or uuid,
-                )
-                return records or None
-            records.extend(page["records"])
-            if page["is_end"] or not page["records"]:
-                break
-            index += 1
-            continue
+            # A missing reply or a refusal from the broker is already logged
+            # by the MQTT layer, with its code.
+            return ack, "no reply over MQTT (see the MQTT lines above)"
         req = {
             "acct": email,
             "hubid": lock.get("hubid", ""),
@@ -1566,27 +1690,47 @@ async def api_query_lock_log_paged(
                 body = await resp.json(content_type=None)
                 cod = str(body.get("cod"))
                 if cod != "200" or "ACK" not in body:
-                    _LOGGER.debug(
-                        "paged log failed: cod=%s lock=%s page=%d (%s)",
-                        cod, lock.get("blename"), index, describe_cod(cod),
-                    )
-                    return records or None
-                page = parse_paging_log_ack(body["ACK"], mc, uuid)
+                    return None, f"senddata cod={cod} ({describe_cod(cod)})"
+                return body["ACK"], ""
+        except Exception:  # noqa: BLE001 - reported below, the read just ends
+            _LOGGER.debug("paged log request failed for %s", name, exc_info=True)
+            return None, "senddata request failed"
+
+    for _ in range(max_pages):
+        cmd_hex = build_paging_log_cmd(
+            mc, uuid, position, start_ms, end_ms, nonce, caps, tz
+        )
+        page = None
+        for attempt in range(2):
+            ack, why = await fetch(cmd_hex)
+            if ack:
+                page = parse_paging_log_ack(ack, mc, uuid, caps.paging_log_cmd_code, tz)
                 if page is None:
-                    return records or None
-        except Exception:
-            _LOGGER.exception("paged log request failed for %s", lock.get("blename"))
+                    why = (
+                        f"a reply that could not be read ({len(ack) // 2} bytes; "
+                        "see 'paged log rejected' above)"
+                    )
+            if page is not None:
+                break
+            _LOGGER.debug(
+                "Lockly paged log: %s, from record %d, attempt %d: %s",
+                name, position, attempt + 1, why,
+            )
+        if page is None:
             return records or None
 
-        records.extend(page["records"])
+        for record in page["records"]:
+            key = (record["tm"], record["co"], record["id"])
+            if key not in seen:
+                seen.add(key)
+                records.append(record)
         _LOGGER.debug(
-            "Lockly paged log: %s page %d — %d record(s), %d/%d",
-            lock.get("blename") or uuid, index,
-            len(page["records"]), page["current"], page["total"],
+            "Lockly paged log: %s from record %d — %d record(s), %d/%d",
+            name, position, len(page["records"]), page["current"], page["total"],
         )
-        if page["is_end"] or not page["records"]:
+        if page["is_end"] or not page["records"] or page["current"] < position:
             break
-        index += 1
+        position = page["current"] + 1
 
     return records
 

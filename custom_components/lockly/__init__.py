@@ -49,6 +49,8 @@ from .api import (
     parse_pwd_list_ack,
     host_password_from,
     is_transient_cod,
+    lock_timezone,
+    paging_window,
     token_renewal_delay,
 )
 from .capabilities import LockCapabilities, resolve_capabilities
@@ -531,9 +533,10 @@ class LocklyCoordinator(DataUpdateCoordinator):
         trusting whatever we last saw — which may be from hours ago.
         """
         lock_id = lock["ID"]
-        status = await api_query_lock_status(
-            self._session, self.jwt, self.email, self.des3_key, lock
-        )
+        # By whichever transport reaches the lock. This used senddata alone,
+        # which a hubless lock refuses with cod=930, logged before every
+        # command (#16).
+        status = await self._query_live_status(lock)
         if status:
             self._learn_from_status(lock, status)
             self._publish_status(lock, status)
@@ -557,10 +560,15 @@ class LocklyCoordinator(DataUpdateCoordinator):
         if lock_id in self._host_passwords:
             return self._host_passwords[lock_id]
 
-        entries = await api_query_passwords(
-            self._session, self.jwt, self.email, self.des3_key, lock,
-            nonce=nonce, caps=self._caps_for(lock),
-        )
+        if self._mqtt_only(lock):
+            # senddata refuses a hubless lock with cod=930; the broker carries
+            # the same credential query.
+            entries = await self._mqtt_credentials(lock, nonce)
+        else:
+            entries = await api_query_passwords(
+                self._session, self.jwt, self.email, self.des3_key, lock,
+                nonce=nonce, caps=self._caps_for(lock),
+            )
         if entries is None:
             # Do not cache a failure — a transient hub timeout should be retried.
             return None
@@ -595,6 +603,8 @@ class LocklyCoordinator(DataUpdateCoordinator):
         if lock is None:
             _LOGGER.warning("Lockly: lock_id %s is not in the discovered lock list", lock_id)
             return False
+        if self._mqtt_only(lock):
+            return await self._send_command_mqtt_only(lock, unlock=unlock)
         nonce = await self._refresh_nonce(lock)
         host_pwd = await self._resolve_host_password(lock, nonce)
         action = api_unlock if unlock else api_lock
@@ -647,6 +657,33 @@ class LocklyCoordinator(DataUpdateCoordinator):
             "transport did not carry it either; see the errors above",
             "unlock" if unlock else "lock",
             lock.get("na") or lock.get("blename") or lock_id,
+        )
+        return False
+
+    async def _send_command_mqtt_only(self, lock: dict, *, unlock: bool) -> bool:
+        """Lock or unlock a hubless lock, over the broker alone.
+
+        senddata relays through a Secure LINK hub, so for a lock without one the
+        pre-command status and credential reads, and the command itself, could
+        only fail with cod=930. Each of those failures was logged before the
+        broker carried the command (#16). _try_mqtt_command re-reads the nonce
+        and host password over the broker itself.
+        """
+        verb = "unlock" if unlock else "lock"
+        name = lock.get("na") or lock.get("blename") or lock["ID"]
+        if not self._live_query_possible(lock):
+            _LOGGER.warning(
+                "Lockly: cannot %s %s — it has no hub, so it is reached over MQTT, "
+                "which is not connected",
+                verb, name,
+            )
+            return False
+        if await self._try_mqtt_command(lock, self._nonces.get(lock["ID"]), None, unlock=unlock):
+            return True
+        _LOGGER.warning(
+            "Lockly: %s failed for %s — the MQTT transport did not carry it; see "
+            "the errors above",
+            verb, name,
         )
         return False
 
@@ -1144,7 +1181,6 @@ class LocklyCoordinator(DataUpdateCoordinator):
         lock_id = lock["ID"]
         nonce = self._nonces.get(lock_id)
         caps = self._caps_for(lock)
-        cutoff = self._history_cutoff_ms()
         # A hubless lock is read over the broker, a page at a time. senddata
         # cannot reach it at all (cod=930, #16), and the bulk read is the one
         # response too large for some links even over a hub.
@@ -1172,9 +1208,13 @@ class LocklyCoordinator(DataUpdateCoordinator):
             async def over_mqtt(frame_hex: str) -> str | None:
                 return await self._mqtt_exchange_raw(lock, frame_hex)
 
+            # The app's own range: the last seven days, day-aligned in the
+            # lock's zone, with an explicit end. An open end is what cut the
+            # read short at its first page (#16).
+            start_ms, end_ms = paging_window(lock_timezone(lock))
             records = await api_query_lock_log_paged(
                 self._session, self.jwt, self.email, self.des3_key, lock,
-                start_ms=cutoff, end_ms=None, nonce=nonce, caps=caps,
+                start_ms=start_ms, end_ms=end_ms, nonce=nonce, caps=caps,
                 exchange=over_mqtt if mqtt_only else None,
             )
             if records:

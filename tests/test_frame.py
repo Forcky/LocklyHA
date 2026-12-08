@@ -19,6 +19,9 @@ from Crypto.Cipher import AES
 from custom_components.lockly.api import (
     _digits_to_packed_hex,
     api_query_lock_log_paged,
+    lock_timezone,
+    paging_window,
+    parse_paging_log_ack,
     build_lock_cmd,
     build_set_auto_lock_cmd,
     disable_auto_lock_in_settings,
@@ -590,9 +593,11 @@ def test_paged_log_over_an_exchange() -> None:
     check("and every record returned", [r["id"] for r in records], [41, 42])
     check("the slot is kept", records[0]["pid"], 3)
     check("and the no-credential sentinel becomes None", records[1]["pid"], None)
-    check("the second request asks for page 1",
-          decrypt_frame(sent[1], MC, UUID)[4 + len(encrypt_master_code(MC, UUID)) + 12:][:4],
-          "0100")
+    position_at = 4 + len(encrypt_master_code(MC, UUID)) + 12
+    check("the first request asks for record 1, as the app does",
+          decrypt_frame(sent[0], MC, UUID)[position_at:][:4], "0100")
+    check("the next continues from the lock's position plus one",
+          decrypt_frame(sent[1], MC, UUID)[position_at:][:4], "0200")
 
     async def silent(_frame_hex: str) -> str | None:
         return None
@@ -603,16 +608,93 @@ def test_paged_log_over_an_exchange() -> None:
           )), None)
 
 
+def test_paged_log_like_the_app() -> None:
+    """Paging, time zone and record layout as the app does them (#16, #10)."""
+    print("paged log: time zone, window, layout, retries")
+    from datetime import timedelta, timezone
+
+    check("tz +11:00 is read", lock_timezone({"tz": "+11:00"}), timezone(timedelta(hours=11)))
+    check("tz -05:30 is read", lock_timezone({"tz": "-05:30"}),
+          timezone(-timedelta(hours=5, minutes=30)))
+    check("a missing tz means local time", lock_timezone({}), None)
+    check("an unreadable one too", lock_timezone({"tz": "Hobart"}), None)
+
+    aedt = timezone(timedelta(hours=11))
+    now = datetime(2026, 12, 8, 20, 15, tzinfo=aedt)
+    start, end = paging_window(aedt, now)
+    check("the window starts at midnight six days ago, lock time",
+          datetime.fromtimestamp(start / 1000, aedt), datetime(2026, 12, 2, tzinfo=aedt))
+    check("and ends at the last moment of today",
+          datetime.fromtimestamp(end / 1000, aedt),
+          datetime(2026, 12, 8, 23, 59, 59, 999000, tzinfo=aedt))
+
+    # Bounds are written in the lock's zone whatever zone HA runs in.
+    caps = resolve_capabilities({"mod": "PGK728WRHK"}, lock_type=105)
+    frame = decrypt_frame(
+        build_paging_log_cmd(MC, UUID, 1, start, end, NONCE, caps, aedt), MC, UUID
+    )
+    base = 4 + len(encrypt_master_code(MC, UUID))
+    check("start date in lock time", frame[base:base + 6], "1A0C02")       # 26-12-02
+    check("end date in lock time", frame[base + 6:base + 12], "1A0C08")    # 26-12-08
+    check("end time is 23:59", frame[base + 16 + 10:base + 16 + 20], "1A0C08173B")
+
+    # 0x94 records split the four middle bytes into a 2-byte slot and a 2-byte
+    # related user (Log148Cmd); 0x7C keeps one 4-byte slot (Log124Cmd).
+    def page_ack(records: list[str], total: int = 1, current: int = 1) -> str:
+        head = "".join(f"{v & 0xFF:02x}{(v >> 8) & 0xFF:02x}"
+                       for v in (total, current, len(records)))
+        return _wrap_response(head + "".join(records))
+
+    rec = _digits_to_packed_hex("261208101500") + "5c" + "03000100" + "2a00"
+    as94 = parse_paging_log_ack(page_ack([rec]), MC, UUID, "94")["records"][0]
+    as7c = parse_paging_log_ack(page_ack([rec]), MC, UUID, "7C")["records"][0]
+    check("0x94: the slot is two bytes", as94["pid"], 3)
+    check("0x94: the related user is the next two", as94.get("related_user"), 1)
+    check("0x7C: the slot is all four", as7c["pid"], 0x00010003)
+    check("the record id is read", as94["id"], 42)
+    check("the time is read in the lock's zone",
+          parse_paging_log_ack(page_ack([rec]), MC, UUID, "94", aedt)["records"][0]["tm"],
+          int(datetime(2026, 12, 8, 10, 15, tzinfo=aedt).timestamp() * 1000))
+
+    # A page that does not arrive is asked for once more, and a record that
+    # appears on two pages is kept once.
+    def r(n: int) -> str:
+        return _digits_to_packed_hex(f"2612081015{n:02d}") + "2a" + "ffff0000" + f"{n:02x}00"
+
+    replies = [None, page_ack([r(1), r(2)], 3, 2), page_ack([r(2), r(3)], 3, 3)]
+    sent: list[str] = []
+
+    async def flaky(frame_hex: str) -> str | None:
+        sent.append(frame_hex)
+        return replies[len(sent) - 1]
+
+    lock = {"ID": UUID, "mc": MC, "blename": "PGK728WRHK0001", "hubid": "", "tz": "+11:00"}
+    records = asyncio.run(api_query_lock_log_paged(
+        None, "jwt", "a@b.com", b"k" * 24, lock, start, end, NONCE, caps, exchange=flaky,
+    ))
+    check("a missing page is retried", len(sent), 3)
+    check("every record once", [x["id"] for x in records], [1, 2, 3])
+    check("an auto lock has no slot", records[0]["pid"], None)
+
+
 def test_open_type_labels() -> None:
     """Readable names for access-log event types, raw code when unknown."""
     print("open type labels")
     check("keypad unlock", describe_open_type("2"), "keypad")
-    check("physical key", describe_open_type("4"), "physical key")
+    # 4 is the thumb-turn ("Unlocked Manually"); the key is 83 (#16).
+    check("4 is a manual unlock", describe_open_type("4"), "unlocked manually")
+    check("83 is the physical key", describe_open_type("83"), "physical key")
     check("low battery", describe_open_type("8"), "low battery")
     check("one-time code", describe_open_type("21"), "one-time code")
-    # Unresolved codes must pass through rather than be guessed at — several
-    # entries sit behind constants that could not be read.
-    check("unknown code passes through", describe_open_type("45"), "type 45")
+    # The codes a Visage logs around every entry, unnamed until 0.7.19.
+    check("42 auto lock", describe_open_type("42"), "auto lock")
+    check("82 door opening", describe_open_type("82"), "door sensor opening")
+    check("92 face", describe_open_type("92"), "face (Visage ID)")
+    check("117 door closing", describe_open_type("117"), "door sensor closing")
+    # Codes whose label the app computes elsewhere pass through rather than
+    # being guessed at.
+    check("an unresolved code passes through", describe_open_type("95"), "type 95")
+    check("as does one beyond the table", describe_open_type("999"), "type 999")
     check("missing code", describe_open_type(None), "unknown")
 
 
@@ -696,6 +778,7 @@ def main() -> int:
         test_log_padding_terminates,
         test_paging_log_frame,
         test_paged_log_over_an_exchange,
+        test_paged_log_like_the_app,
         test_open_type_labels,
         test_credential_dedupe,
         test_operator_resolution,

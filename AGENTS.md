@@ -97,6 +97,17 @@ Ruff needs nothing installed:
 docker run --rm -v "$PWD:/src" -w /src ghcr.io/astral-sh/ruff:latest check
 ```
 
+That bind mount only works when the Docker daemon runs on this machine. With a
+remote context the mount resolves on the remote host, finds an empty directory,
+and ruff prints `No Python files found` followed by `All checks passed!`, which
+is not a pass. Copy the files in instead:
+
+```
+docker create --name ruff-lockly -w /src ghcr.io/astral-sh/ruff:latest check
+docker cp ruff.toml ruff-lockly:/src/ && docker cp custom_components ruff-lockly:/src/ && docker cp tests ruff-lockly:/src/
+docker start -a ruff-lockly; docker rm ruff-lockly
+```
+
 ---
 
 ## Architecture

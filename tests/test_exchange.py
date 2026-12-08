@@ -691,6 +691,47 @@ async def main():
           log_calls, [("bulk", P1), ("paged", P1, False)])
     check("and never touches the broker", s.raw_frames, [])
 
+    # A command to a hubless lock ran senddata's status and credential reads
+    # first, each refused with cod=930 and logged, before the broker carried it
+    # (#16). It now goes to the broker directly.
+    print("a hubless lock's commands go straight to MQTT")
+    rest_calls = []
+
+    async def rest_spy(*_a, **_k):
+        rest_calls.append("rest")
+        return None
+
+    for name in ("api_query_lock_status", "api_query_passwords", "api_lock", "api_unlock"):
+        setattr(lockly_mod, name, rest_spy)
+
+    class CmdStandIn:
+        _send_command = Coord._send_command
+        _send_command_mqtt_only = Coord._send_command_mqtt_only
+        _live_query_possible = Coord._live_query_possible
+        _mqtt_only = staticmethod(Coord._mqtt_only)
+
+        def __init__(self, lock, connected, mqtt_ok=True):
+            self.lock, self._nonces = lock, {lock["ID"]: "N1"}
+            self._mqtt_manager = Broker(connected)
+            self.mqtt_ok, self.tried = mqtt_ok, []
+        def _get_lock(self, lock_id):
+            return self.lock if lock_id == self.lock["ID"] else None
+        async def _try_mqtt_command(self, lock, nonce, host_pwd, *, unlock):
+            self.tried.append((lock["ID"], nonce, host_pwd, unlock))
+            return self.mqtt_ok
+
+    s = CmdStandIn(hubless, connected=True)
+    check("the command succeeds", await Coord._send_command(s, H1, unlock=False), True)
+    check("over the broker, with the last nonce", s.tried, [(H1, "N1", None, False)])
+    check("with no senddata call of any kind", rest_calls, [])
+
+    s = CmdStandIn(hubless, connected=False)
+    check("with MQTT down it fails", await Coord._send_command(s, H1, unlock=True), False)
+    check("without trying anything", (s.tried, rest_calls), ([], []))
+
+    s = CmdStandIn(hubless, connected=True, mqtt_ok=False)
+    check("a broker failure is reported", await Coord._send_command(s, H1, unlock=True), False)
+
     print()
     print(f"{len(fails)} failure(s): {fails}" if fails else "all exchange checks passed")
     return 1 if fails else 0
