@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Lockly-Konto",
+        "description": "Gib deine Zugangsdaten für die Lockly-App ein.",
+        "data": {
+          "email": "E-Mail-Adresse",
+          "password": "Passwort"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "E-Mail-Adresse oder Passwort ist falsch",
+      "no_devices": "Anmeldung erfolgreich, aber keine Schlösser gefunden",
+      "cannot_connect": "Verbindung zu den Lockly-Servern nicht möglich"
+    },
+    "abort": {
+      "already_configured": "Das Lockly-Konto ist bereits eingerichtet"
+    }
+  }
+}
