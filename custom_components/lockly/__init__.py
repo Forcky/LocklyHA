@@ -1201,6 +1201,12 @@ class LocklyCoordinator(DataUpdateCoordinator):
         # cannot reach it at all (cod=930, #16), and the bulk read is the one
         # response too large for some links even over a hub.
         mqtt_only = self._mqtt_only(lock)
+        # Log times are read in this zone, so a wrong offset here shifts every
+        # record. Nothing else shows it (#10).
+        _LOGGER.debug(
+            "Lockly lock log: %s time zone from Lockly is %r",
+            lock.get("blename") or lock_id, lock.get("tz"),
+        )
 
         if lock_id in self._prefer_paged_log or mqtt_only:
             records = None
