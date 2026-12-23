@@ -744,6 +744,7 @@ async def main():
             self.jwt, self.des3_key, self.email, self._session = "t", b"k" * 24, "a@b.com", None
             self.locks, self.hass, self.data = [hub], CloudHass(), {P1: {}}
             self._history_cursors, self._cloud_history_exhausted = {}, set()
+            self._seen_cloud_events = {}
         async def _ensure_session(self): pass
         def async_set_updated_data(self, data): self.data = data
 
@@ -765,6 +766,33 @@ async def main():
           (await last_access(keypad, auto_lock))["id"], 1)
     check("a named event counts as somebody without a slot",
           (await last_access(keypad, by_app, auto_lock))["id"], 3)
+
+    # A cloud cursor stuck at 0 returned the same page on every poll, and every
+    # recent event in it was fired again each time (#10).
+    print("each cloud event is fired once")
+    page = []
+
+    async def stuck_history(*_a):
+        return [dict(e) for e in page], 0
+
+    lockly_mod.api_get_lock_history = stuck_history
+    fired.clear()
+    s = CloudStandIn()
+    page[:] = [keypad, keypad, auto_lock]
+    await Coord._async_poll_history(s)
+    check("a record repeated within a page fires once", [f["event_id"] for f in fired], [1, 2])
+    await Coord._async_poll_history(s)
+    check("the same page again fires nothing", len(fired), 2)
+    check("and Last Access is still set", s.data[P1]["last_access_event"]["id"], 1)
+    page.append({**keypad, "tm": now_ms + 1000, "id": 4})
+    await Coord._async_poll_history(s)
+    check("a new event in the same page still fires", [f["event_id"] for f in fired], [1, 2, 4])
+    check("and becomes the last access", s.data[P1]["last_access_event"]["id"], 4)
+    old = now_ms - 30 * 86400 * 1000
+    s._seen_cloud_events[P1].add((old, "2", 9))
+    await Coord._async_poll_history(s)
+    check("events past the cutoff are forgotten",
+          any(k[0] == old for k in s._seen_cloud_events[P1]), False)
 
     # A command to a hubless lock ran senddata's status and credential reads
     # first, each refused with cod=930 and logged, before the broker carried it
