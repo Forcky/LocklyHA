@@ -194,6 +194,8 @@ class LocklyCoordinator(DataUpdateCoordinator):
         # Record ids already surfaced from a lock's own log, so re-reading it
         # does not re-fire events for activity we have already reported.
         self._seen_log_ids: dict[str, set] = {}
+        # The same for the cloud log: (tm, co, id) of each event already fired.
+        self._seen_cloud_events: dict[str, set[tuple]] = {}
         # Locks whose bulk log read has failed; these use the paged query only.
         self._prefer_paged_log: set[str] = set()
         # Locks whose access log has been read this session.  Reading it wakes
@@ -1376,6 +1378,17 @@ class LocklyCoordinator(DataUpdateCoordinator):
                     lock.get("blename") or lock_id, len(events), oldest, newest, cutoff,
                 )
 
+            # Fire each event once.  A cursor that does not advance hands back
+            # the same page on every poll, and a page can repeat a record, so
+            # neither the cursor nor the page can be trusted to be new (#10).
+            # Keys that have aged out are dropped, since the events they stand
+            # for are no longer recent.
+            seen = {
+                key for key in self._seen_cloud_events.get(lock_id, ())
+                if key[0] >= cutoff
+            }
+            self._seen_cloud_events[lock_id] = seen
+
             for event in recent:
                 _LOGGER.debug("lockly history event raw: %s", event)
                 # The cloud passes the "no credential" sentinel through as a
@@ -1387,6 +1400,10 @@ class LocklyCoordinator(DataUpdateCoordinator):
                 # event agree, and so it is computed once per event.
                 event["operator"] = operator
                 event["operator_candidates"] = candidates
+                key = (event.get("tm"), event.get("co"), event.get("id"))
+                if key in seen:
+                    continue
+                seen.add(key)
                 self.hass.bus.async_fire(
                     "lockly_lock_event",
                     {

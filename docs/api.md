@@ -853,7 +853,7 @@ Body:
 | `el` | Event list — array of `HistoryUploadRequest.OpenLock` objects |
 | `LAST_EVENT_SYNC_TIME` | Cursor for next call — save and pass as `time` on the next request |
 
-Save `LAST_EVENT_SYNC_TIME` and pass it as `time` on the next call to receive only new events.
+Save `LAST_EVENT_SYNC_TIME` and pass it as `time` on the next call to receive only new events. Don't rely on it: for some locks it stays at 0 and every call returns the whole log again, and one response can hold the same record more than once (#10). The integration fires each event once, by `tm`, `co` and `id`.
 
 ### Event object fields (`el[]`)
 
