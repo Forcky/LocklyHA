@@ -504,6 +504,11 @@ class LocklyCoordinator(DataUpdateCoordinator):
                     # from no sensor being fitted.
                     "wired_door_sensor_connected": lock_id in self._door_sensor_proven,
                 }
+                if self.data is not None:
+                    # In place now rather than when the poll ends, so whatever
+                    # arrives while the other locks are queried builds on this
+                    # reading instead of being overwritten by it.
+                    self.data = {**self.data, lock_id: result[lock_id]}
                 any_ok = True
             elif self.data and lock_id in self.data:
                 result[lock_id] = self.data[lock_id]
@@ -527,7 +532,12 @@ class LocklyCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("All lock queries failed — forcing re-login next cycle")
             self.jwt = None
 
-        return result
+        # One slow lock can hold a poll open for half a minute. An access log, a
+        # push or a command's result that landed on another lock meanwhile is
+        # newer than what was gathered above. Returning the older copy put the
+        # old lock state back and wiped Last Access (#10).
+        current = self.data or {}
+        return {lock_id: current.get(lock_id, data) for lock_id, data in result.items()}
 
     async def _refresh_nonce(self, lock: dict) -> str | None:
         """Live status query immediately before a command, to sync the nonce.
