@@ -319,7 +319,7 @@ Events returned by `getlkhist` are `HistoryUploadRequest.OpenLock` objects. The 
 | `tm` | long | Timestamp in epoch ms |
 | `na` | string | Operator name — may be empty for anonymous keypad/fingerprint entries |
 | `id` | long | Lock record ID — use for deduplication |
-| `pid` | int | Credential/keypad slot ID used |
+| `pid` | int | Credential/keypad slot ID used. All ones (`255`, `65535`) means no credential — see `NO_CREDENTIAL_SLOTS` |
 | `logVer` | int | Log version |
 
 Do not use `eventType`, `lockUserName`, `timestamp`, `eventId`, etc. — those are imagined getter names that do not exist in the serialised JSON.
