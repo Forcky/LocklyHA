@@ -865,7 +865,7 @@ Fields are the raw Java field names from `HistoryUploadRequest.OpenLock` — the
 | `tm` | long | Timestamp in epoch ms |
 | `na` | string | Operator name — empty for anonymous keypad/fingerprint entries |
 | `id` | long | Lock record ID (use for deduplication) |
-| `pid` | int | Credential slot / keypad ID used |
+| `pid` | int | Credential slot / keypad ID used. All ones (`255`, `65535`) means no credential: an auto-lock or door event |
 | `logVer` | int | Log version |
 
 **Important:** Do not use `eventType`, `lockUserName`, `timestamp`, `eventId`, etc. — those names do not exist in the serialised JSON.

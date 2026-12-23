@@ -454,6 +454,7 @@ Credentials (email and password) are stored in HA's config entry. The integratio
 - Some older Lockly hardware generations may use a different BLE command for locking. Open an issue with your lock's BLE name (shown in the Lockly app) so support can be added.
 
 **Last Access sensor shows "Unknown"**
+- Where the log is read from the lock itself, that happens once after a restart, with one retry about five minutes later if the lock doesn't answer. After that, run `lockly.read_access_log` to read it again.
 - Normal for anonymous keypad entries (no named user assigned to that PIN in the Lockly app). The sensor will show a name once a named user is added in the app.
 
 **`lockly_lock_event` bus events never fire**

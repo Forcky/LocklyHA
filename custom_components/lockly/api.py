@@ -1040,6 +1040,11 @@ _BLE_ERRORS = {
 # These say *how* the lock was opened or what it reported, not which credential
 # was used: fingerprint and RFID slots are told apart through separate sensor
 # lists that these locks do not expose.
+# Credential slots that mean "no credential": all ones, in the one-, two- and
+# four-byte widths the lock and the cloud log use.  They mark events that are not
+# somebody unlocking, such as an auto-lock or a door event.
+NO_CREDENTIAL_SLOTS = frozenset({0xFF, 0xFFFF, 0xFFFFFFFF})
+
 _OPEN_TYPE_LABELS = {
     "2": "keypad",
     "4": "unlocked manually",
@@ -1612,7 +1617,7 @@ def parse_paging_log_ack(
                 record["related_user"] = le16(rec[18:22])
             else:
                 slot = sum(int(rec[14 + n * 2:16 + n * 2], 16) << (8 * n) for n in range(4))
-            record["pid"] = None if slot in (0xFF, 0xFFFF, 0xFFFFFFFF) else slot
+            record["pid"] = None if slot in NO_CREDENTIAL_SLOTS else slot
             record["id"] = le16(rec[22:26])
             records.append(record)
         return {

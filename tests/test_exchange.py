@@ -667,6 +667,7 @@ async def main():
             self.jwt, self.des3_key, self.email, self._session = "t", b"k" * 24, "a@b.com", None
             self._nonces, self._capabilities = {}, {}
             self._prefer_paged_log, self._lock_log_read = set(), set()
+            self._lock_log_retried = set()
             self._mqtt_manager = Broker(connected)
             self.raw_frames = []
         async def _mqtt_exchange_raw(self, lock, frame_hex, quiet=False):
@@ -690,6 +691,80 @@ async def main():
     check("a hub lock still tries the bulk read, then pages over senddata",
           log_calls, [("bulk", P1), ("paged", P1, False)])
     check("and never touches the broker", s.raw_frames, [])
+
+    # A Visage refused its log at startup and answered an hour later, but the
+    # refusal had spent the session's only read (#10).
+    print("a failed startup log read is retried once, and only once")
+    answers = []
+
+    async def paged_answer(*_a, **_k):
+        log_calls.append("paged")
+        return answers.pop(0)
+
+    lockly_mod.api_query_lock_log_paged = paged_answer
+
+    async def polls(count, replies, force=False):
+        log_calls.clear()
+        answers[:] = replies
+        s = LogStandIn(connected=True)
+        for _ in range(count):
+            await Coord._maybe_read_lock_log(s, hubless, force=force)
+        return s
+
+    await polls(5, [None, None])
+    check("a lock that never answers is read twice, not on every poll", len(log_calls), 2)
+    await polls(5, [None, []])
+    check("an answer on the retry ends it", len(log_calls), 2)
+    await polls(5, [[]])
+    check("an empty log is an answer, so there is no retry", len(log_calls), 1)
+    s = await polls(1, [None], force=True)
+    await Coord._maybe_read_lock_log(s, hubless)
+    check("a failed manual read does not queue an automatic one", len(log_calls), 1)
+
+    # The cloud log passed the no-credential sentinel through as a slot, so an
+    # auto-lock showed as "Slot 65535" (#10).
+    print("the cloud log's no-credential events are not a slot")
+    now_ms = int(time.time() * 1000)
+    fired = []
+
+    class Bus:
+        def async_fire(self, _name, data): fired.append(data)
+
+    class CloudHass:
+        bus = Bus()
+
+    class CloudStandIn:
+        _history_cutoff_ms = Coord._history_cutoff_ms
+        _history_start_cursor = Coord._history_start_cursor
+        _is_recent_event = staticmethod(Coord._is_recent_event)
+        _resolve_operator = staticmethod(Coord._resolve_operator)
+        _latest_access = staticmethod(Coord._latest_access)
+
+        def __init__(self):
+            self.jwt, self.des3_key, self.email, self._session = "t", b"k" * 24, "a@b.com", None
+            self.locks, self.hass, self.data = [hub], CloudHass(), {P1: {}}
+            self._history_cursors, self._cloud_history_exhausted = {}, set()
+        async def _ensure_session(self): pass
+        def async_set_updated_data(self, data): self.data = data
+
+    async def last_access(*events):
+        async def history(*_a):
+            return [dict(e) for e in events], 1
+        lockly_mod.api_get_lock_history = history
+        fired.clear()
+        s = CloudStandIn()
+        await Coord._async_poll_history(s)
+        return s.data[P1]["last_access_event"]
+
+    auto_lock = {"co": "42", "tm": now_ms, "id": 2, "pid": 65535, "na": ""}
+    keypad = {"co": "2", "tm": now_ms - 5000, "id": 1, "pid": 3, "na": ""}
+    by_app = {"co": "43", "tm": now_ms - 1000, "id": 3, "pid": 255, "na": "Sam"}
+    check("65535 becomes no credential", (await last_access(auto_lock))["pid"], None)
+    check("and the bus event has no user id", fired[0]["user_id"], "")
+    check("somebody's entry is preferred to the auto-lock after it",
+          (await last_access(keypad, auto_lock))["id"], 1)
+    check("a named event counts as somebody without a slot",
+          (await last_access(keypad, by_app, auto_lock))["id"], 3)
 
     # A command to a hubless lock ran senddata's status and credential reads
     # first, each refused with cod=930 and logged, before the broker carried it

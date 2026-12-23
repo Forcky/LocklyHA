@@ -17,6 +17,7 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    NO_CREDENTIAL_SLOTS,
     api_cached_status,
     api_get_devices,
     api_get_heartbeat,
@@ -198,6 +199,8 @@ class LocklyCoordinator(DataUpdateCoordinator):
         # Locks whose access log has been read this session.  Reading it wakes
         # the lock, so it is done once and then only on request.
         self._lock_log_read: set[str] = set()
+        # Locks whose failed read has been given its one retry this session.
+        self._lock_log_retried: set[str] = set()
         # Locks observed reporting a CLOSED door circuit, which only a fitted
         # sensor can produce.  Used to gate the door sensor entity.
         self._door_sensor_proven: set[str] = set()
@@ -1142,7 +1145,7 @@ class LocklyCoordinator(DataUpdateCoordinator):
         return 0
 
     async def _maybe_read_lock_log(self, lock: dict, force: bool = False) -> None:
-        """Read the lock's access log at most once per session, unless forced.
+        """Read the lock's access log once per session, unless forced.
 
         Reading it goes over senddata, which wakes the lock — and a woken lock
         beeps if its BLE sound is enabled, as well as costing battery.  Doing
@@ -1154,6 +1157,12 @@ class LocklyCoordinator(DataUpdateCoordinator):
         asked for via lockly.read_access_log.  The cost of that is a Last Access
         value that does not refresh on its own; the alternative is a lock that
         beeps at the household every five minutes.
+
+        A read that fails is tried once more, on the next history poll.  A lock
+        can refuse its log just after a restart and answer minutes later (#10),
+        and without a retry Last Access stayed unknown for the whole session.
+        One retry and no more: a lock that never answers must not be woken on
+        every poll.
         """
         lock_id = lock["ID"]
         if not force and lock_id in self._lock_log_read:
@@ -1169,14 +1178,21 @@ class LocklyCoordinator(DataUpdateCoordinator):
                     lock.get("na") or lock.get("blename") or lock_id,
                 )
             return
+        # Marked before the read, not after, so an overlapping poll cannot start
+        # a second one.
         self._lock_log_read.add(lock_id)
-        await self._poll_lock_log(lock)
+        answered = await self._poll_lock_log(lock)
+        if not answered and not force and lock_id not in self._lock_log_retried:
+            self._lock_log_retried.add(lock_id)
+            self._lock_log_read.discard(lock_id)
 
-    async def _poll_lock_log(self, lock: dict) -> None:
+    async def _poll_lock_log(self, lock: dict) -> bool:
         """Read the access log from the lock itself and surface recent records.
 
         Used where the cloud log is barren.  This wakes the lock, so it is only
         reached once the cloud path has been shown to be useless for that lock.
+
+        Returns whether the lock answered.  An empty log is an answer.
         """
         lock_id = lock["ID"]
         nonce = self._nonces.get(lock_id)
@@ -1227,7 +1243,7 @@ class LocklyCoordinator(DataUpdateCoordinator):
                 "Lockly lock log: %s read failed (bulk and paged)",
                 lock.get("blename") or lock_id,
             )
-            return
+            return records is not None
 
         cutoff = self._history_cutoff_ms()
         recent = [r for r in records if self._is_recent_event(r, cutoff)]
@@ -1236,7 +1252,7 @@ class LocklyCoordinator(DataUpdateCoordinator):
             lock.get("blename") or lock_id, len(records), len(recent),
         )
         if not recent:
-            return
+            return True
 
         seen = self._seen_log_ids.setdefault(lock_id, set())
         for record in sorted(recent, key=lambda r: r.get("tm") or 0):
@@ -1263,15 +1279,24 @@ class LocklyCoordinator(DataUpdateCoordinator):
             )
 
         if self.data and lock_id in self.data:
-            # Prefer the most recent record that identifies somebody.  Many
-            # records carry the "no credential" sentinel — auto-lock and door
-            # events — and reporting one of those as the last access answers a
-            # different question than the sensor is asking.
-            attributable = [r for r in recent if r.get("pid") is not None]
-            latest = max(attributable or recent, key=lambda r: r.get("tm") or 0)
+            latest = self._latest_access(recent)
             self.async_set_updated_data(
                 {**self.data, lock_id: {**self.data[lock_id], "last_access_event": latest}}
             )
+        return True
+
+    @staticmethod
+    def _latest_access(events: list[dict]) -> dict:
+        """The event Last Access should show.
+
+        Prefer the most recent one that identifies somebody.  Many carry no
+        credential — auto-lock and door events — and reporting one of those as
+        the last access answers a different question than the sensor is asking.
+        """
+        attributable = [
+            e for e in events if e.get("pid") is not None or e.get("operator")
+        ]
+        return max(attributable or events, key=lambda e: e.get("tm") or 0)
 
     def _history_cutoff_ms(self) -> int:
         """Timestamp below which an access-log record is not worth surfacing."""
@@ -1347,6 +1372,10 @@ class LocklyCoordinator(DataUpdateCoordinator):
 
             for event in recent:
                 _LOGGER.debug("lockly history event raw: %s", event)
+                # The cloud passes the "no credential" sentinel through as a
+                # slot number, which showed as "Slot 65535" (#10).
+                if event.get("pid") in NO_CREDENTIAL_SLOTS:
+                    event["pid"] = None
                 operator, candidates = self._resolve_operator(lock, event)
                 # Resolution is attached to the event so the sensor and the bus
                 # event agree, and so it is computed once per event.
@@ -1382,7 +1411,7 @@ class LocklyCoordinator(DataUpdateCoordinator):
                 await self._maybe_read_lock_log(lock)
 
             if recent and self.data and lock_id in self.data:
-                latest = max(recent, key=lambda e: e.get("tm", 0))
+                latest = self._latest_access(recent)
                 updated = {
                     **self.data,
                     lock_id: {**self.data[lock_id], "last_access_event": latest},
