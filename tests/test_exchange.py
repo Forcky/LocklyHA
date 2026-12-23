@@ -508,6 +508,41 @@ async def main():
     check("the new reading is applied", out["x"].get("is_locked"), True)
     check("an old voltage is not carried over", "wakeup_voltage" in out["x"], False)
 
+    # The first lock's data was gathered, then a slow query to the second held
+    # the poll open while an access log and a push arrived for the first. The
+    # poll finished by putting its older copy back.
+    print("a poll does not undo what arrives while it runs")
+
+    async def poll_with_arrivals(first_answers, **pushed):
+        s = PollStandIn()
+        s.locks = [*s.locks, {"ID": "y", "na": "Slow", "hubid": "PGH220UG2082979T"}]
+        s.data["x"]["low_battery"] = True
+
+        async def slow(_s, _j, _k, _e, lock):
+            if lock["ID"] == "y":
+                s.data = {**s.data, "x": {**s.data["x"], "last_access_event": {"tm": 2},
+                                          "door_sensor_open": True, **pushed}}
+                return None
+            if not first_answers:
+                return None
+            return {"is_locked": True, "low_battery": False, "door_sensor_open": False}
+
+        lockly_mod.api_cached_status = slow
+        return (await Coord._async_update_data(s))["x"]
+
+    x = await poll_with_arrivals(True)
+    check("a log read meanwhile is kept", x["last_access_event"], {"tm": 2})
+    check("so is a pushed state", x["door_sensor_open"], True)
+    check("the poll's own reading still replaces what did not change",
+          (x["is_locked"], x["low_battery"]), (True, False))
+    # Before the poll: unlocked. Read as locked, then unlocked again meanwhile,
+    # so the arrival matches the old value and only its order shows it is newer.
+    x = await poll_with_arrivals(True, is_locked=False)
+    check("an arrival equal to the state before the poll still wins", x["is_locked"], False)
+    x = await poll_with_arrivals(False)
+    check("and with no reading, the arrivals still win",
+          (x["last_access_event"], x["door_sensor_open"], x["is_locked"]), ({"tm": 2}, True, False))
+
     # A hubless lock can only be reached over MQTT. The startup query and the
     # re-probe used senddata alone, so those locks sat at `unknown` after every
     # restart until used, and the all-failed re-login dropped the token just
