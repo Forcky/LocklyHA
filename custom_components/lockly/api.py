@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 from Crypto.Cipher import AES, DES3
 from Crypto.PublicKey import RSA
+from homeassistant.util import dt as dt_util
 
 from .capabilities import (
     _NO_PASSWORDS_ACK,
@@ -1320,13 +1321,26 @@ def build_query_log_cmd(
     return _aes_wrap(raw, derive_aes_key(master_code, uuid))
 
 
+def _seasonal_offsets(zone: tzinfo) -> set[timedelta | None]:
+    """A zone's UTC offsets this year: one, or two where clocks change."""
+    year = datetime.now(zone).year
+    return {datetime(year, month, 1, tzinfo=zone).utcoffset() for month in (1, 7)}
+
+
 def lock_timezone(lock: dict) -> tzinfo | None:
-    """The lock's own UTC offset, from the lock list's ``tz`` field ("+11:00").
+    """The zone the lock's clock runs in, from the lock list's ``tz`` ("+11:00").
 
     The app reads log times, and builds the paged log query's date range, in
     this zone: TimeZoneUtil does TimeZone.getTimeZone("GMT" + tz). None when the
     field is missing or unreadable, which means local time, just as the app
     falls back to the phone's own zone.
+
+    The offset can be out of date. Two locks in US Eastern still reported -4:00
+    in December, while their clocks had moved to -5:00 (#10). The app gets away
+    with it because it shows the time in the same offset it reads it in, but an
+    absolute timestamp comes out an hour early. So an offset that Home
+    Assistant's own zone uses in either season means that zone, daylight saving
+    included. Any other offset is a lock somewhere else, and is used as it is.
     """
     match = re.fullmatch(r"([+-])(\d{1,2})(?::?(\d{2}))?", str(lock.get("tz") or "").strip())
     if not match:
@@ -1335,7 +1349,12 @@ def lock_timezone(lock: dict) -> tzinfo | None:
     if hours > 14 or minutes > 59:
         return None
     offset = timedelta(hours=hours, minutes=minutes)
-    return timezone(-offset if sign == "-" else offset)
+    if sign == "-":
+        offset = -offset
+    home = dt_util.DEFAULT_TIME_ZONE
+    if offset in _seasonal_offsets(home):
+        return home
+    return timezone(offset)
 
 
 def paging_window(tz: tzinfo | None, now: datetime | None = None) -> tuple[int, int]:

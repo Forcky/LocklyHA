@@ -677,6 +677,56 @@ def test_paged_log_like_the_app() -> None:
     check("an auto lock has no slot", records[0]["pid"], None)
 
 
+def test_lock_clock_across_daylight_saving() -> None:
+    """A lock's ``tz`` can be left on the other season's offset (#10)."""
+    print("lock time zone: daylight saving")
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    from homeassistant.util import dt as dt_util
+
+    def ms(*args, tz) -> int:
+        return int(datetime(*args, tzinfo=tz).timestamp() * 1000)
+
+    def read(tz: str, digits: str) -> int:
+        """The epoch time of a record whose lock clock showed ``digits``."""
+        rec = _digits_to_packed_hex(digits) + "04" + "ffff0000" + "2a00"
+        ack = _wrap_response("010001000100" + rec)
+        return parse_paging_log_ack(
+            ack, MC, UUID, "94", lock_timezone({"tz": tz}))["records"][0]["tm"]
+
+    est = timezone(timedelta(hours=-5))
+    edt = timezone(timedelta(hours=-4))
+    original = dt_util.DEFAULT_TIME_ZONE
+    try:
+        dt_util.set_default_time_zone(ZoneInfo("America/New_York"))
+        # The lock clock and the app both said 23:04 when the door was opened.
+        check("a summer offset in winter", read("-4:00", "261223230445"),
+              ms(2026, 12, 23, 23, 4, 45, tz=est))
+        check("the right offset in winter", read("-5:00", "261223230445"),
+              ms(2026, 12, 23, 23, 4, 45, tz=est))
+        check("a winter offset in summer", read("-5:00", "260723230445"),
+              ms(2026, 7, 23, 23, 4, 45, tz=edt))
+        check("a lock in another zone keeps its offset",
+              lock_timezone({"tz": "+10:00"}), timezone(timedelta(hours=10)))
+        start, end = paging_window(
+            lock_timezone({"tz": "-4:00"}), datetime(2026, 12, 23, 23, 30, tzinfo=est))
+        check("the query's range is in local days", (start, end),
+              (ms(2026, 12, 17, tz=est), ms(2026, 12, 24, tz=est) - 1))
+
+        dt_util.set_default_time_zone(ZoneInfo("Australia/Hobart"))
+        check("the same south of the equator", read("+11:00", "260723101500"),
+              ms(2026, 7, 23, 10, 15, tz=timezone(timedelta(hours=10))))
+
+        dt_util.set_default_time_zone(ZoneInfo("Australia/Brisbane"))
+        check("no daylight saving, nothing to correct", read("+10:00", "261223101500"),
+              ms(2026, 12, 23, 10, 15, tz=timezone(timedelta(hours=10))))
+        check("and +11:00 is another zone there",
+              lock_timezone({"tz": "+11:00"}), timezone(timedelta(hours=11)))
+    finally:
+        dt_util.set_default_time_zone(original)
+
+
 def test_open_type_labels() -> None:
     """Readable names for access-log event types, raw code when unknown."""
     print("open type labels")
@@ -779,6 +829,7 @@ def main() -> int:
         test_paging_log_frame,
         test_paged_log_over_an_exchange,
         test_paged_log_like_the_app,
+        test_lock_clock_across_daylight_saving,
         test_open_type_labels,
         test_credential_dedupe,
         test_operator_resolution,

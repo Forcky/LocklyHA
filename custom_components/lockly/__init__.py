@@ -1216,8 +1216,9 @@ class LocklyCoordinator(DataUpdateCoordinator):
         # Log times are read in this zone, so a wrong offset here shifts every
         # record. Nothing else shows it (#10).
         _LOGGER.debug(
-            "Lockly lock log: %s time zone from Lockly is %r",
+            "Lockly lock log: %s time zone from Lockly is %r, reading its log in %s",
             lock.get("blename") or lock_id, lock.get("tz"),
+            lock_timezone(lock) or "local time",
         )
 
         if lock_id in self._prefer_paged_log or mqtt_only:
