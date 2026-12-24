@@ -276,6 +276,11 @@ The integration polls `getlkhist` every 5 minutes for each lock and fires a `loc
 
 `event_type` is a readable name taken from the Lockly app's own list, such as `keypad`, `auto lock`, `face (Visage ID)` or `door sensor closing`. Codes the app names some other way come through as `type N`. `event_code` carries the raw number, and it is the safer thing to match in an automation. **Changed in 0.7.19:** code 4 is now `unlocked manually` (the thumb-turn), and `physical key` moved to code 83, which is the key. If an automation matched `physical key`, check which of the two you meant.
 
+For **PGD628F** records read directly from the lock, **Last Access** and
+`lockly_lock_event` now report `fingerprint` instead of `type 11`. The raw
+`event_code` remains `"11"`. If your automation matches `type 11`, update it
+for this model and source. Cloud records and other models are unchanged.
+
 > **Status: 🚧 In progress** — event field names have been verified against the APK, but live hardware testing is still required.
 
 ### MQTT real-time push (🚧 depends on your hub)

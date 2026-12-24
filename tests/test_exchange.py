@@ -783,18 +783,50 @@ async def main():
         async def _ensure_session(self): pass
         def async_set_updated_data(self, data): self.data = data
 
-    async def last_access(*events):
+    async def last_access(*events, coordinator=None):
         async def history(*_a):
             return [dict(e) for e in events], 1
         lockly_mod.api_get_lock_history = history
         fired.clear()
-        s = CloudStandIn()
+        s = coordinator if coordinator is not None else CloudStandIn()
         await Coord._async_poll_history(s)
         return s.data[P1]["last_access_event"]
 
     auto_lock = {"co": "42", "tm": now_ms, "id": 2, "pid": 65535, "na": ""}
     keypad = {"co": "2", "tm": now_ms - 5000, "id": 1, "pid": 3, "na": ""}
     by_app = {"co": "43", "tm": now_ms - 1000, "id": 3, "pid": 255, "na": "Sam"}
+
+    # A second read skips the bus event but still replaces Last Access.
+    from custom_components.lockly.sensor import LocklyLastAccessSensor
+
+    class DirectStandIn(CloudStandIn, LogStandIn):
+        def __init__(self):
+            CloudStandIn.__init__(self)
+            LogStandIn.__init__(self, connected=True)
+            self._prefer_paged_log.add(P1)
+            self._seen_log_ids = {}
+
+    fingerprint = dict(keypad, co="11")
+    for model, expected in (("PGD628F", "fingerprint"), ("PGD628FN", "type 11")):
+        lock = dict(hub, mod=model)
+        s = DirectStandIn()
+        sensor = LocklyLastAccessSensor(s, lock)
+        fired.clear()
+        for _ in range(2):
+            answers.append([fingerprint.copy(), dict(auto_lock, pid=None)])
+            await Coord._poll_lock_log(s, lock)
+            attrs = sensor.extra_state_attributes
+            check(f"{model} Last Access", (attrs["event_code"], attrs["event_type"]), ("11", expected))
+        check(f"{model} direct events", [(e["event_code"], e["event_type"]) for e in fired],
+              [("11", expected), ("42", "auto lock")])
+
+    s = CloudStandIn()
+    s.locks = [dict(hub, mod="PGD628F")]
+    sensor = LocklyLastAccessSensor(s, s.locks[0])
+    await last_access(fingerprint, coordinator=s)
+    for output, fields in (("bus", fired[0]), ("Last Access", sensor.extra_state_attributes)):
+        check(f"PGD628F cloud {output} keeps the fallback",
+              (fields["event_code"], fields["event_type"]), ("11", "type 11"))
     check("65535 becomes no credential", (await last_access(auto_lock))["pid"], None)
     check("and the bus event has no user id", fired[0]["user_id"], "")
     check("somebody's entry is preferred to the auto-lock after it",
