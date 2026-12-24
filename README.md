@@ -274,6 +274,8 @@ When you lock or unlock from HA, the integration sends a BLE command through the
 
 The integration polls `getlkhist` every 5 minutes for each lock and fires a `lockly_lock_event` HA bus event for each new entry. The event includes `event_type`, `user_name`, `timestamp`, and `event_id`. The **Last Access** sensor on each lock device shows the most recent entry's user name and event details.
 
+When a log is read from the lock itself, its times are in the lock's own clock. Lockly can go on reporting a lock's summer offset in winter, or the reverse, so the integration uses Home Assistant's time zone, with its daylight saving, whenever the reported offset is one that zone uses. A lock in a different zone that shares an offset with yours for part of the year (one in Brisbane, with Home Assistant in Sydney) can be an hour out while the clocks differ.
+
 `event_type` is a readable name taken from the Lockly app's own list, such as `keypad`, `auto lock`, `face (Visage ID)` or `door sensor closing`. Codes the app names some other way come through as `type N`. `event_code` carries the raw number, and it is the safer thing to match in an automation. **Changed in 0.7.19:** code 4 is now `unlocked manually` (the thumb-turn), and `physical key` moved to code 83, which is the key. If an automation matched `physical key`, check which of the two you meant.
 
 > **Status: 🚧 In progress** — event field names have been verified against the APK, but live hardware testing is still required.
