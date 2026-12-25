@@ -1275,6 +1275,12 @@ class LocklyCoordinator(DataUpdateCoordinator):
 
         seen = self._seen_log_ids.setdefault(lock_id, set())
         for record in sorted(recent, key=lambda r: r.get("tm") or 0):
+            # The PGD628F reports fingerprint unlocks as 11 in its own log.
+            # Label even repeated records: Last Access is rebuilt on every read.
+            code = record.get("co")
+            record["_direct_event_type"] = (
+                "fingerprint" if lock.get("mod") == "PGD628F" and code == "11" else describe_open_type(code)
+            )
             if record.get("id") in seen:
                 continue
             seen.add(record.get("id"))
@@ -1286,7 +1292,7 @@ class LocklyCoordinator(DataUpdateCoordinator):
                 {
                     "lock_id": lock_id,
                     "lock_name": lock.get("na") or lock.get("blename") or lock_id,
-                    "event_type": describe_open_type(record.get("co")),
+                    "event_type": record["_direct_event_type"],
                     "event_code": record.get("co"),
                     "user_id": str(record.get("pid") if record.get("pid") is not None else ""),
                     "user_name": operator or "",

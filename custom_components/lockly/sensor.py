@@ -192,7 +192,7 @@ class LocklyLastAccessSensor(CoordinatorEntity, SensorEntity):
         attrs: dict = {
             # Raw numeric code, plus a readable name where the code is known.
             "event_code": event.get("co"),
-            "event_type": describe_open_type(event.get("co")),
+            "event_type": event.get("_direct_event_type") or describe_open_type(event.get("co")),
             "credential_slot": event.get("pid"),
             "timestamp": event.get("tm"),
             "event_id": event.get("id"),
